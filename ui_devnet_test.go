@@ -1,15 +1,19 @@
 package main
 
 import (
+	"context"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/oboo/moho/internal/devnet"
 	"github.com/oboo/moho/internal/settings"
+	"github.com/oboo/moho/internal/sysproxy"
 )
 
 func TestDevnetSection(t *testing.T) {
@@ -28,7 +32,7 @@ func TestDevnetSection(t *testing.T) {
 		}
 	})
 	dev := func() DevNet { return u.snap.Peek().Dev }
-	tt := ui.NewTesterWith(u.settingsView, 760, 1100, ui.TesterOptions{})
+	tt := ui.NewTesterWith(u.settingsView, 760, 1300, ui.TesterOptions{})
 	tt.Advance(time.Second)
 	if err := tt.Click("开发者网络"); err != nil {
 		t.Fatal(err)
@@ -171,4 +175,159 @@ func TestAppSwitchFollowsTheApp(t *testing.T) {
 		t.Error("a turn the app refused stayed off")
 	}
 	noUntracked(t, tt)
+}
+
+func TestDevnetTailscaleDNSUI(t *testing.T) {
+	u := fixtureUI()
+	u.editSnap(func(s *Snapshot) {
+		s.Settings = settings.Defaults.Clone()
+		s.Settings.Tun = true
+		s.Dev = DevNet{
+			Env: devnet.Env{
+				Tailscale: devnet.Tailscale{
+					Installed: true, State: "Running", Iface: "utun9",
+					Suffix: "tail.corp.example.com", MagicDNS: true, DNSKnown: true, AcceptDNS: true,
+					SplitDNS: []devnet.SplitDNS{{Domain: "corp.example.com", Servers: []string{"10.1.1.1"}}},
+				},
+			},
+			Warnings: []string{"Tailscale 已开启接管系统 DNS（Use Tailscale DNS / MagicDNS 接管），会导致 TUN 下按域名的分流规则失效。请在 Tailscale 中关闭「Use Tailscale DNS」（或运行 tailscale set --accept-dns=false）；关闭后 Bowel 会继续自动接管 MagicDNS 和 Split DNS 分流"},
+		}
+	})
+	tt := ui.NewTesterWith(u.settingsView, 760, 1300, ui.TesterOptions{})
+	tt.Advance(time.Second)
+	if err := tt.Click("开发者网络"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	for _, want := range []string{
+		"Tailscale MagicDNS",
+		"已开启 · 已接管系统 DNS（建议关闭）",
+		"Tailscale Split DNS",
+		"corp.example.com → 10.1.1.1",
+		"自动生成 Tailscale Split DNS 分流",
+	} {
+		if !tt.HasText(want) {
+			t.Errorf("missing %q in %q", want, tt.Texts())
+		}
+	}
+	// Clicking the Split DNS auto-generate toggle switches it off (default is on).
+	sw, ok := tt.AccessByRole(ui.RoleSwitch, "自动生成 Tailscale Split DNS 分流")
+	if !ok {
+		t.Fatal("no switch for 自动生成 Tailscale Split DNS 分流")
+	}
+	if !sw.Checked {
+		t.Error("split DNS switch should default to on")
+	}
+	tt.ClickAt(ui.Point{X: sw.Bounds.X + sw.Bounds.W/2, Y: sw.Bounds.Y + sw.Bounds.H/2})
+	tt.Frame()
+	tt.Frame()
+	if !u.shownSettings().DevSplitDNSOff {
+		t.Error("clicking split DNS switch did not set DevSplitDNSOff")
+	}
+	noUntracked(t, tt)
+
+	// Verify tailscaleMagicDNSWord states.
+	for want, ts := range map[string]devnet.Tailscale{
+		"已开启 · 已接管系统 DNS（建议关闭）": {MagicDNS: true, AcceptDNS: true, DNSKnown: true},
+		"已接管系统 DNS（建议关闭）":       {AcceptDNS: true, DNSKnown: true},
+		"已开启 · 未接管系统 DNS":       {MagicDNS: true, DNSKnown: true},
+		"已开启":                   {MagicDNS: true},
+		"未开启":                   {DNSKnown: true},
+		"未知":                    {},
+	} {
+		if got := tailscaleMagicDNSWord(ts); got != want {
+			t.Errorf("%+v: %q, want %q", ts, got, want)
+		}
+	}
+}
+
+func TestDevReportAcceptDNSWarning(t *testing.T) {
+	a := &App{}
+	a.dev.env = devnet.Env{
+		Tailscale: devnet.Tailscale{Installed: true, State: "Running", Iface: "utun9", MagicDNS: true, AcceptDNS: true, DNSKnown: true},
+	}
+	s := settings.Defaults.Clone()
+	s.Tun = true
+	r := a.devReport(s, false)
+	if !slicesContainsSub(r.Warnings, "--accept-dns=false") {
+		t.Errorf("expected Tailscale DNS warning under TUN, got %q", r.Warnings)
+	}
+	a.dev.env.Tailscale.AcceptDNS = false
+	r = a.devReport(s, false)
+	if slicesContainsSub(r.Warnings, "--accept-dns=false") {
+		t.Errorf("unexpected Tailscale DNS warning when AcceptDNS is false: %q", r.Warnings)
+	}
+}
+
+func slicesContainsSub(list []string, sub string) bool {
+	for _, s := range list {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDevLoopInstantWatch(t *testing.T) {
+	origDetect, origWatch, origDNS, origProxy := devDetect, devWatch, osDNS, osProxy
+	t.Cleanup(func() { devDetect, devWatch, osDNS, osProxy = origDetect, origWatch, origDNS, origProxy })
+	osDNS.supported = false
+	osProxy.enable = func(string, int, []string) error { return nil }
+	osProxy.disable = func() error { return nil }
+	osProxy.snapshot = func() (sysproxy.Saved, error) { return sysproxy.Saved{}, nil }
+	osProxy.restore = func(context.Context, sysproxy.Saved) error { return nil }
+	osProxy.check = func(int) (sysproxy.Status, error) { return sysproxy.Status{}, nil }
+
+	var calls atomic.Int32
+	woke := make(chan struct{}, 1)
+	devDetect = func(context.Context, bool) devnet.Env {
+		if calls.Add(1) == 1 {
+			select {
+			case woke <- struct{}{}:
+			default:
+			}
+		}
+		return devnet.Env{}
+	}
+	trigger := make(chan struct{}, 1)
+	devWatch = func(ctx context.Context) <-chan struct{} {
+		out := make(chan struct{}, 1)
+		go func() {
+			defer close(out)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-trigger:
+					out <- struct{}{}
+				}
+			}
+		}()
+		return out
+	}
+
+	mygo.App.SetPath(mygo.PathUserData, t.TempDir())
+	t.Cleanup(func() { mygo.App.SetPath(mygo.PathUserData, "") })
+	a, err := newApp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.headless = true
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.devLoop()
+	}()
+	trigger <- struct{}{}
+	select {
+	case <-woke:
+	case <-time.After(2 * time.Second):
+		t.Fatal("devLoop did not wake immediately on devWatch event")
+	}
+	a.shutdown()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("devLoop did not stop on shutdown")
+	}
 }

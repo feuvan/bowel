@@ -121,6 +121,8 @@ type Options struct {
 	DevOff bool `json:"devNetOff"`
 	// DevOffScenarios are the scenarios switched off.
 	DevOffScenarios []string `json:"devNetOffScenarios"`
+	// DevSplitDNSOff stops automatic DNS routing for Tailscale Split DNS routes.
+	DevSplitDNSOff bool `json:"devNetSplitDnsOff"`
 	// DevExtra are the user's own suffixes and networks.
 	DevExtra []string `json:"devNetExtra"`
 

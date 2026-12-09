@@ -25,7 +25,11 @@ import (
 // devDetect reads the machine's networks. Tests replace it.
 var devDetect = (&devnet.Detector{}).Detect
 
-// devEvery is how soon a network that came or went is noticed.
+// devWatch listens for kernel network/route changes. Tests replace it.
+var devWatch = devnet.Watch
+
+// devEvery is how soon a network that came or went is noticed if no kernel
+// event arrived.
 const devEvery = 20 * time.Second
 
 // ipv6Watch finds out whether the network has IPv6. Tests replace it.
@@ -52,6 +56,7 @@ type devState struct {
 	at         time.Time
 	dnsOutside bool
 	lease      dnsLease
+	cancel     context.CancelFunc
 }
 
 func (a *App) devEnv() devnet.Env {
@@ -112,7 +117,12 @@ func overlayOf(s settings.Settings, env devnet.Env) devnet.Overlay {
 	if s.ImportedRouting == "" { // the user's rules are paused under an imported config
 		proxied = proxiedRules(routes.Build(s.Routing, s.Rules), s.Rules)
 	}
-	return withTailnet(s, devnet.Compile(devnet.Options{Disabled: s.DevOffScenarios, Extra: s.DevExtra, Proxied: proxied}, env))
+	return withTailnet(s, devnet.Compile(devnet.Options{
+		Disabled:    s.DevOffScenarios,
+		Extra:       s.DevExtra,
+		SplitDNSOff: s.DevSplitDNSOff,
+		Proxied:     proxied,
+	}, env))
 }
 
 // proxiedRules are the user's active rules that lead to a proxy or a block,
@@ -174,11 +184,31 @@ func (a *App) applyDev(s settings.Settings, build func(devnet.Overlay) ([]byte, 
 	return false, err
 }
 
-// devLoop follows the machine's networks.
+// devLoop follows the machine's networks, reacting immediately to kernel
+// interface/route changes and falling back to a periodic ticker.
 func (a *App) devLoop() {
+	ctx, cancel := context.WithCancel(context.Background())
+	a.dev.mu.Lock()
+	a.dev.cancel = cancel
+	a.dev.mu.Unlock()
+	defer cancel()
+
+	changed := devWatch(ctx)
 	t := time.NewTicker(devEvery)
 	defer t.Stop()
-	for range t.C {
+	for {
+		var tick bool
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-changed:
+			if !ok {
+				changed = nil
+				continue
+			}
+		case <-t.C:
+			tick = true
+		}
 		if a.isQuitting() {
 			return
 		}
@@ -189,9 +219,11 @@ func (a *App) devLoop() {
 		}
 		a.devSync()
 		// Without a window nothing shows the tools or the sources.
-		if a.tools.ticks++; a.tools.ticks%toolsEvery == 0 && !a.headless {
-			a.refreshTools()
-			a.probeSources()
+		if tick {
+			if a.tools.ticks++; a.tools.ticks%toolsEvery == 0 && !a.headless {
+				a.refreshTools()
+				a.probeSources()
+			}
 		}
 	}
 }
@@ -218,6 +250,9 @@ func (a *App) devSync() {
 	}
 	a.syncBypass()
 	a.applySystemDNS()
+	if a.uiRef() != nil {
+		a.emit()
+	}
 }
 
 // syncBypass gives the system proxy the bypass list as it stands, if it
@@ -290,6 +325,12 @@ func (a *App) devReport(s settings.Settings, ownTun bool) DevNet {
 	}
 	if env.Tailscale.ExitNode != "" && s.Tun {
 		r.Warnings = append(r.Warnings, fmt.Sprintf(i18n.T("Tailscale 正在用出口节点 %s，它和 TUN 都要接管默认路由，请关掉其中一个", "Tailscale is using the exit node %s. It and TUN both take the default route, so turn one of them off"), env.Tailscale.ExitNode))
+	}
+	if env.Tailscale.Iface != "" && s.Tun && env.Tailscale.AcceptDNS {
+		r.Warnings = append(r.Warnings, i18n.T(
+			"Tailscale 已开启接管系统 DNS（Use Tailscale DNS / MagicDNS 接管），会导致 TUN 下按域名的分流规则失效。请在 Tailscale 中关闭「Use Tailscale DNS」（或运行 tailscale set --accept-dns=false）；关闭后 Bowel 会继续自动接管 MagicDNS 和 Split DNS 分流",
+			"Tailscale is taking over system DNS (Use Tailscale DNS / MagicDNS), which breaks domain-based routing under TUN. Turn off \"Use Tailscale DNS\" in Tailscale (or run tailscale set --accept-dns=false); Bowel will continue handling MagicDNS and Split DNS automatically",
+		))
 	}
 	foreign := slices.Clone(env.DefaultTunnels)
 	if ownTun {

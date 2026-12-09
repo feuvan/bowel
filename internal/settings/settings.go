@@ -430,7 +430,7 @@ func (s *Settings) takeMachine(from Settings) {
 	s.HTTPPort, s.SocksPort, s.ExtraPorts = from.HTTPPort, from.SocksPort, from.ExtraPorts
 	s.Authentication, s.LanAllowedIPs = from.Authentication, from.LanAllowedIPs
 	s.Interface, s.TunDevice = from.Interface, from.TunDevice
-	s.DevOff, s.DevOffScenarios, s.DevExtra = from.DevOff, from.DevOffScenarios, from.DevExtra
+	s.DevOff, s.DevOffScenarios, s.DevSplitDNSOff, s.DevExtra = from.DevOff, from.DevOffScenarios, from.DevSplitDNSOff, from.DevExtra
 	s.ExtController, s.ExtSecret = from.ExtController, from.ExtSecret
 	s.Tailnet = from.Tailnet
 	s.Nearby = from.Nearby

@@ -18,7 +18,7 @@ var machineKeys = []string{
 	"systemProxy", "tun", "paused", "gateway", "gatewayAuto", "gatewayAutoLan", "gatewayDevices",
 	"mixedPort", "allowLan", "httpPort", "socksPort", "extraPorts", "authentication", "lanAllowedIps",
 	"interface", "tunDevice",
-	"devNetOff", "devNetOffScenarios", "devNetExtra",
+	"devNetOff", "devNetOffScenarios", "devNetSplitDnsOff", "devNetExtra",
 	"extController", "extSecret",
 	"mcpPolicy", "tailnet", "toggleShortcut", "skinStill", "largeText", "nearby",
 	"webdavKeepBackups",

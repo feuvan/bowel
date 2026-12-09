@@ -356,6 +356,10 @@ var settingTexts = map[string]settingText{
 		name:  words{"关闭的开发者场景", "Disabled developer scenarios"},
 		about: words{"不再自动直连的开发者网络场景", "Developer network scenarios no longer kept direct"},
 	},
+	"devNetSplitDnsOff": {
+		name:  words{"关闭 Tailscale Split DNS 自动分流", "Disable automatic Tailscale Split DNS routing"},
+		about: words{"不再自动为 Tailscale 探测到的 Split DNS 域名生成 DNS 分流", "Stop generating DNS routing rules for Tailscale Split DNS domains"},
+	},
 	"devNetExtra": {
 		name:  words{"我的内网", "My internal networks"},
 		about: words{"公司的域名后缀或网段，如 corp.example、10.8.0.0/16", "Your company's domain suffixes or networks, as corp.example or 10.8.0.0/16"},
